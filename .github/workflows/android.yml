@@ -1,0 +1,47 @@
+name: Android prototype build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - name: Configure Android NDK
+        run: |
+          test -d "$ANDROID_NDK_LATEST_HOME"
+          echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: npm test
+      - run: npm run tauri -- icon public/favicon.svg
+      - run: npm run tauri -- android init --ci --skip-targets-install
+      - run: npm run tauri -- android build --ci --debug --apk --target aarch64 armv7
+      - name: Verify APK signature
+        run: |
+          signer="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          mapfile -t packages < <(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk')
+          test "${#packages[@]}" -gt 0
+          for apk in "${packages[@]}"; do
+            "$signer" verify --min-sdk-version 24 "$apk"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lazy-remote-android-demo
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error

@@ -1,0 +1,5 @@
+{
+  "app": {
+    "windows": [{ "label": "main", "title": "Lazy Remote", "backgroundColor": "#141918" }]
+  }
+}

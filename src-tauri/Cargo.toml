@@ -1,0 +1,21 @@
+[package]
+name = "lazy-remote"
+version = "0.1.0"
+description = "A local-first TV control interface — demonstration prototype"
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "lazy_remote_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[profile.release]
+strip = true
+codegen-units = 1
+lto = true
