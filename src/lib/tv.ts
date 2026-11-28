@@ -21,18 +21,23 @@ export type Device = {
   channelKeys: boolean;
   volumeControl: boolean;
 };
-export type Connection = { stage: 'pin'; name: string } | { stage: 'connected'; device: Device };
+export type Paired = { device: Device; saved: boolean };
+export type Connection = { stage: 'pin'; name: string } | ({ stage: 'connected' } & Paired);
+export type RememberedTv = Candidate;
+export type Restoration = { remembered: RememberedTv | null; device: Device | null };
 export type TvApp = { id: string; name: string };
 export type TvKey = 'home' | 'back' | 'up' | 'down' | 'left' | 'right' | 'ok' | 'louder' |
-  'quieter' | 'mute' | 'power' | 'play' | 'pause' | 'channelUp' | 'channelDown' | 'source';
+  'quieter' | 'mute' | 'power' | 'play' | 'pause' | 'channelUp' | 'channelDown' | 'source' | 'liveTv' | 'antennaCable' | 'satellite';
 
 export const nativeTvAvailable = isTauri();
 
 export const tv = {
   discover: () => invoke<Candidate[]>('tv_discover'),
   connect: (address: string, platform: Platform) => invoke<Connection>('tv_connect', { address, platform }),
-  finishPairing: (pin: string) => invoke<Device>('tv_finish_pairing', { pin }),
+  finishPairing: (pin: string) => invoke<Paired>('tv_finish_pairing', { pin }),
+  restore: () => invoke<Restoration>('tv_restore'),
   status: () => invoke<Device | null>('tv_status'),
+  suspend: () => invoke<void>('tv_suspend'),
   disconnect: () => invoke<void>('tv_disconnect'),
   send: (key: TvKey) => invoke<void>('tv_send', { key }),
   tune: (number: string, confirm: boolean) => invoke<void>('tv_tune_channel', { number, confirm }),

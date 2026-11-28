@@ -8,13 +8,15 @@ use chromiacast::android_tv::{
 };
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, State};
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, Mutex};
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 use tv_rs_tizen::{TizenClient, TizenRemoteKey, TizenSession};
-use tv_rs_transport::{cert_sink, TlsPolicy};
+use tv_rs_transport::{cert_sink, CertFingerprint, TlsPolicy};
 use tv_rs_webos::{extract_socket_path, PointerFrame, PointerSocket, SsapUri, WebosClient, WebosSession};
+
+use crate::pairing_store::{self, Credential, SavedPairing};
 
 const CLIENT: &str = "Lazy Remote";
 const ANDROID_SERVICE: &str = "_androidtvremote2._tcp.local.";
@@ -63,7 +65,26 @@ pub struct Device {
 #[serde(tag = "stage", rename_all = "camelCase")]
 pub enum Connection {
     Pin { name: String },
-    Connected { device: Device },
+    Connected { device: Device, saved: bool },
+}
+
+#[derive(Serialize)]
+pub struct Paired {
+    device: Device,
+    saved: bool,
+}
+
+#[derive(Serialize)]
+pub struct RememberedTv {
+    name: String,
+    address: Ipv4Addr,
+    platform: Platform,
+}
+
+#[derive(Default, Serialize)]
+pub struct Restoration {
+    remembered: Option<RememberedTv>,
+    device: Option<Device>,
 }
 
 #[derive(Serialize)]
@@ -76,7 +97,7 @@ pub struct TvApp {
 #[serde(rename_all = "camelCase")]
 pub enum Key {
     Home, Back, Up, Down, Left, Right, Ok, Louder, Quieter, Mute,
-    Power, Play, Pause, ChannelUp, ChannelDown, Source,
+    Power, Play, Pause, ChannelUp, ChannelDown, Source, LiveTv, AntennaCable, Satellite,
 }
 
 struct AndroidConnection {
@@ -110,12 +131,45 @@ enum Slot {
     Live(Session),
 }
 
-pub struct TvState(Mutex<Slot>);
+#[derive(Default)]
+pub struct TvState {
+    slot: Mutex<Slot>,
+    #[cfg(any(target_os = "android", windows))]
+    suspended: std::sync::atomic::AtomicBool,
+}
 
-impl Default for TvState {
+impl Default for Slot {
     fn default() -> Self {
-        Self(Mutex::new(Slot::Idle))
+        Self::Idle
     }
+}
+
+#[cfg(any(target_os = "android", windows))]
+pub fn window_activity(window: &tauri::Window, event: &tauri::WindowEvent) {
+    use std::sync::atomic::Ordering;
+    use tauri::{Emitter, Manager};
+
+    let active = match event {
+        #[cfg(target_os = "android")]
+        tauri::WindowEvent::Suspended => false,
+        #[cfg(target_os = "android")]
+        tauri::WindowEvent::Resumed => true,
+        #[cfg(windows)]
+        tauri::WindowEvent::Focused(focused) => *focused,
+        _ => return,
+    };
+    let app = window.app_handle().clone();
+    app.state::<TvState>().suspended.store(!active, Ordering::Release);
+    if !active {
+        tauri::async_runtime::spawn(async move {
+            let state = app.state::<TvState>();
+            let mut slot = state.slot.lock().await;
+            if state.suspended.load(Ordering::Acquire) {
+                *slot = Slot::Idle;
+            }
+        });
+    }
+    let _ = window.emit("tv-app-active", active);
 }
 
 fn local_address(value: &str) -> TvResult<Ipv4Addr> {
@@ -221,16 +275,17 @@ async fn discover_android(daemon: &ServiceDaemon) -> TvResult<Vec<Candidate>> {
 #[tauri::command]
 pub async fn tv_connect(
     state: State<'_, TvState>,
+    app: AppHandle,
     address: String,
     platform: Platform,
 ) -> TvResult<Connection> {
     let address = local_address(&address)?;
-    let mut slot = state.0.try_lock().map_err(|_| BUSY)?;
+    let mut slot = state.slot.try_lock().map_err(|_| BUSY)?;
     if matches!(*slot, Slot::Live(_)) {
         return Err("Сначала отключитесь от текущего телевизора.");
     }
     *slot = Slot::Idle;
-    let next = match platform {
+    let (next, credential) = match platform {
         Platform::AndroidTv => {
             let identity = tokio::task::spawn_blocking(|| AndroidTvRemoteIdentity::generate(CLIENT))
                 .await
@@ -250,49 +305,106 @@ pub async fn tv_connect(
             };
             return Ok(Connection::Pin { name });
         }
-        Platform::Webos => connect_webos(address).await?,
-        Platform::Tizen => connect_tizen(address).await?,
+        Platform::Webos => {
+            let (session, fingerprint) = connect_webos(address, None, CONNECTION_TIMEOUT).await?;
+            let credential = session.session.client_key().filter(|key| !key.is_empty()).map(|key| Credential::Webos {
+                fingerprint: fingerprint.to_hex(),
+                client_key: key.to_owned(),
+            });
+            (Session::Webos(Box::new(session)), credential)
+        }
+        Platform::Tizen => {
+            let tls = TlsPolicy::TrustOnFirstUse(cert_sink());
+            let session = connect_tizen(address, tls.clone(), None, CONNECTION_TIMEOUT).await?;
+            let credential = session.token().filter(|token| !token.is_empty())
+                .zip(tls.recorded_fingerprint())
+                .map(|(token, fingerprint)| Credential::Tizen {
+                    fingerprint: fingerprint.to_hex(),
+                    token: token.to_owned(),
+                });
+            (Session::Tizen(Box::new(session)), credential)
+        }
     };
-    let device = next.device();
+    let Paired { device, saved } = remember(&app, &next, address, credential);
     *slot = Slot::Live(next);
-    Ok(Connection::Connected { device })
+    Ok(Connection::Connected { device, saved })
 }
 
-async fn connect_webos(address: Ipv4Addr) -> TvResult<Session> {
-    let tls = TlsPolicy::TrustOnFirstUse(cert_sink());
-    let client = WebosClient::new(address.to_string())
+fn remember(app: &AppHandle, session: &Session, address: Ipv4Addr, credential: Option<Credential>) -> Paired {
+    let device = session.device();
+    let saved = match credential {
+        Some(credential) => pairing_store::save(app, &SavedPairing {
+            address, name: device.name.clone(), credential,
+        }),
+        None => {
+            // The selected TV doesn't issue a reusable credential. Stop restoring the previous one.
+            let _ = pairing_store::forget(app);
+            false
+        }
+    };
+    Paired { device, saved }
+}
+
+async fn connect_webos(
+    address: Ipv4Addr,
+    saved: Option<(CertFingerprint, &str)>,
+    duration: Duration,
+) -> TvResult<(WebosConnection, CertFingerprint)> {
+    let tls = saved.as_ref().map_or_else(|| TlsPolicy::TrustOnFirstUse(cert_sink()), |(fingerprint, _)| TlsPolicy::Pinned(*fingerprint));
+    let mut client = WebosClient::new(address.to_string())
         .pinned_port(3001)
         .with_device_name(CLIENT)
         .with_tls_policy(tls.clone());
-    let mut session = timeout(CONNECTION_TIMEOUT, client.connect()).await
+    if let Some((_, key)) = saved {
+        client = client.with_client_key(key);
+    }
+    let mut session = timeout(duration, client.connect()).await
         .ok().and_then(Result::ok)
         .ok_or("LG webOS не подтвердил подключение. Проверьте адрес и разрешите запрос на экране ТВ.")?;
-    let fingerprint = tls.recorded_fingerprint().ok_or("Не получен сертификат LG webOS.")?;
+    let fingerprint = match saved {
+        Some((fingerprint, _)) => fingerprint,
+        None => tls.recorded_fingerprint().ok_or("Не получен сертификат LG webOS.")?,
+    };
     let volume = timeout(Duration::from_secs(2), session.get_volume()).await.ok().and_then(Result::ok);
-    Ok(Session::Webos(Box::new(WebosConnection {
+    Ok((WebosConnection {
         session, pointer: None, policy: TlsPolicy::Pinned(fingerprint), address, apps: Vec::new(), volume,
-    })))
+    }, fingerprint))
 }
 
-async fn connect_tizen(address: Ipv4Addr) -> TvResult<Session> {
-    let client = TizenClient::new(address.to_string())
+async fn connect_tizen(
+    address: Ipv4Addr,
+    tls: TlsPolicy,
+    token: Option<&str>,
+    duration: Duration,
+) -> TvResult<TizenSession> {
+    let mut client = TizenClient::new(address.to_string())
         .pinned_port(8002)
         .with_device_name(CLIENT)
-        .with_tls_policy(TlsPolicy::TrustOnFirstUse(cert_sink()))
-        .with_handshake_timeout(CONNECTION_TIMEOUT);
-    let session = timeout(CONNECTION_TIMEOUT, TizenSession::connect(&client)).await
+        .with_tls_policy(tls)
+        .with_handshake_timeout(duration);
+    if let Some(token) = token {
+        client = client.with_token(token);
+    }
+    timeout(duration, TizenSession::connect(&client)).await
         .ok().and_then(Result::ok)
-        .ok_or("Samsung Tizen не подтвердил подключение. Проверьте адрес и разрешите запрос на экране ТВ.")?;
-    Ok(Session::Tizen(Box::new(session)))
+        .ok_or("Samsung Tizen не подтвердил подключение. Проверьте адрес и разрешите запрос на экране ТВ.")
+}
+
+async fn open_android(address: Ipv4Addr, identity: &AndroidTvRemoteIdentity) -> TvResult<Session> {
+    let remote = timeout(COMMAND_TIMEOUT, AndroidTvRemote::connect(
+        IpAddr::V4(address), identity, AndroidTvRemoteClientInfo::default(),
+    )).await.ok().and_then(Result::ok).ok_or(DISCONNECTED)?;
+    let events = remote.subscribe();
+    Ok(Session::Android(Box::new(AndroidConnection { remote, events })))
 }
 
 #[tauri::command]
-pub async fn tv_finish_pairing(state: State<'_, TvState>, pin: String) -> TvResult<Device> {
+pub async fn tv_finish_pairing(state: State<'_, TvState>, app: AppHandle, pin: String) -> TvResult<Paired> {
     let pin = pin.trim();
     if pin.len() != 6 || !pin.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("Введите шесть символов с экрана телевизора: цифры и буквы A–F.");
     }
-    let mut slot = state.0.try_lock().map_err(|_| BUSY)?;
+    let mut slot = state.slot.try_lock().map_err(|_| BUSY)?;
     if !matches!(*slot, Slot::Pairing { .. }) {
         return Err("Запросите новый код на телевизоре.");
     }
@@ -304,15 +416,63 @@ pub async fn tv_finish_pairing(state: State<'_, TvState>, pin: String) -> TvResu
     timeout(COMMAND_TIMEOUT, session.finish(pin)).await
         .ok().and_then(Result::ok)
         .ok_or("Телевизор не принял код. Запросите новый код и попробуйте снова.")?;
-    let remote = timeout(COMMAND_TIMEOUT, AndroidTvRemote::connect(
-        IpAddr::V4(address), &identity, AndroidTvRemoteClientInfo::default(),
-    )).await.ok().and_then(Result::ok)
-        .ok_or("Телевизор принял код, но канал управления не открылся. Подключитесь снова.")?;
-    let events = remote.subscribe();
-    let session = Session::Android(Box::new(AndroidConnection { remote, events }));
-    let device = session.device();
+    let session = open_android(address, &identity).await
+        .map_err(|_| "Телевизор принял код, но канал управления не открылся. Подключитесь снова.")?;
+    let paired = remember(&app, &session, address, Some(Credential::AndroidTv {
+        certificate: identity.certificate_der().to_vec(),
+        private_key: identity.private_key_pkcs8_der().to_vec(),
+    }));
     *slot = Slot::Live(session);
-    Ok(device)
+    Ok(paired)
+}
+
+async fn restore_saved(saved: SavedPairing) -> TvResult<Session> {
+    let address = saved.address;
+    match &saved.credential {
+        Credential::AndroidTv { certificate, private_key } => {
+            let certificate = certificate.clone();
+            let private_key = private_key.clone();
+            let identity = tokio::task::spawn_blocking(move || AndroidTvRemoteIdentity::from_der(certificate, private_key))
+                .await.ok().and_then(Result::ok).ok_or(DISCONNECTED)?;
+            open_android(address, &identity).await
+        }
+        Credential::Webos { fingerprint, client_key } => {
+            let fingerprint = CertFingerprint::from_hex(fingerprint).map_err(|_| DISCONNECTED)?;
+            let (connection, _) = connect_webos(address, Some((fingerprint, client_key)), COMMAND_TIMEOUT).await?;
+            Ok(Session::Webos(Box::new(connection)))
+        }
+        Credential::Tizen { fingerprint, token } => {
+            let fingerprint = CertFingerprint::from_hex(fingerprint).map_err(|_| DISCONNECTED)?;
+            let session = connect_tizen(address, TlsPolicy::Pinned(fingerprint), Some(token), COMMAND_TIMEOUT).await?;
+            Ok(Session::Tizen(Box::new(session)))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn tv_restore(state: State<'_, TvState>, app: AppHandle) -> TvResult<Restoration> {
+    let mut slot = state.slot.lock().await;
+    #[cfg(any(target_os = "android", windows))]
+    if state.suspended.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(Restoration::default());
+    }
+    if let Slot::Live(session) = &mut *slot {
+        if !session.disconnected() {
+            return Ok(Restoration { remembered: None, device: Some(session.device()) });
+        }
+    }
+    *slot = Slot::Idle;
+    let Some(saved) = pairing_store::load(&app)? else { return Ok(Restoration::default()); };
+    let remembered = Some(RememberedTv { name: saved.name.clone(), address: saved.address, platform: saved.platform() });
+    let device = match restore_saved(saved).await {
+        Ok(session) => {
+            let device = session.device();
+            *slot = Slot::Live(session);
+            Some(device)
+        }
+        Err(_) => None,
+    };
+    Ok(Restoration { remembered, device })
 }
 
 impl Session {
@@ -329,6 +489,7 @@ impl Session {
                 device.name = display_name(&format!("{} {}", info.vendor(), info.model()), "Android TV");
                 device.keys = remote.features().contains(AndroidTvRemoteFeatures::KEY);
                 device.channel_keys = device.keys;
+                device.input_picker = device.keys;
                 device.power = remote.features().contains(AndroidTvRemoteFeatures::POWER);
                 device.powered_on = device.power.then(|| remote.powered_on());
                 if let Some(volume) = remote.volume().filter(|value| value.maximum > 0) {
@@ -369,7 +530,7 @@ impl Session {
 
 #[tauri::command]
 pub async fn tv_status(state: State<'_, TvState>) -> TvResult<Option<Device>> {
-    let mut slot = state.0.try_lock().map_err(|_| BUSY)?;
+    let mut slot = state.slot.try_lock().map_err(|_| BUSY)?;
     if let Slot::Live(session) = &mut *slot {
         if !session.disconnected() {
             return Ok(Some(session.device()));
@@ -380,17 +541,22 @@ pub async fn tv_status(state: State<'_, TvState>) -> TvResult<Option<Device>> {
 }
 
 #[tauri::command]
-pub async fn tv_disconnect(state: State<'_, TvState>) -> TvResult<()> {
-    let mut slot = state.0.try_lock().map_err(|_| BUSY)?;
-    if let Slot::Live(Session::Android(connection)) = std::mem::replace(&mut *slot, Slot::Idle) {
-        let _ = timeout(Duration::from_secs(2), connection.remote.close()).await;
-    }
+pub async fn tv_suspend(state: State<'_, TvState>) -> TvResult<()> {
+    *state.slot.lock().await = Slot::Idle;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn tv_disconnect(state: State<'_, TvState>, app: AppHandle) -> TvResult<()> {
+    let mut slot = state.slot.try_lock().map_err(|_| BUSY)?;
+    pairing_store::forget(&app)?;
+    *slot = Slot::Idle;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn tv_send(state: State<'_, TvState>, key: Key) -> TvResult<()> {
-    let mut slot = state.0.try_lock().map_err(|_| BUSY)?;
+    let mut slot = state.slot.try_lock().map_err(|_| BUSY)?;
     let Slot::Live(session) = &mut *slot else { return Err(DISCONNECTED) };
     let result = timeout(COMMAND_TIMEOUT, send_key(session, key)).await.unwrap_or(Err(DISCONNECTED));
     if result == Err(DISCONNECTED) {
@@ -406,7 +572,7 @@ async fn send_key(session: &mut Session, key: Key) -> TvResult<()> {
             let result = if matches!(key, Key::Power) {
                 remote.press_power_key().await
             } else {
-                remote.press_key(android_key(key)?).await
+                remote.press_key(android_key(key)).await
             };
             result.map_err(|error| match error {
                 chromiacast::android_tv::AndroidTvError::UnsupportedFeature(_) => UNSUPPORTED,
@@ -414,31 +580,34 @@ async fn send_key(session: &mut Session, key: Key) -> TvResult<()> {
             })
         }
         Session::Webos(connection) => connection.send(key).await,
-        Session::Tizen(session) => session.send_key(tizen_key(key)).await.map_err(|_| DISCONNECTED),
+        Session::Tizen(session) => session.send_key(tizen_key(key)?).await.map_err(|_| DISCONNECTED),
     }
 }
 
-fn android_key(key: Key) -> TvResult<AndroidTvKeyCode> {
+fn android_key(key: Key) -> AndroidTvKeyCode {
     use AndroidTvKeyCode as A;
-    Ok(match key {
+    match key {
         Key::Home => A::HOME, Key::Back => A::BACK, Key::Up => A::DPAD_UP, Key::Down => A::DPAD_DOWN,
         Key::Left => A::DPAD_LEFT, Key::Right => A::DPAD_RIGHT, Key::Ok => A::DPAD_CENTER,
         Key::Louder => A::VOLUME_UP, Key::Quieter => A::VOLUME_DOWN, Key::Mute => A::VOLUME_MUTE,
         Key::Power => A::POWER, Key::Play => A::from_raw(126), Key::Pause => A::from_raw(127),
         Key::ChannelUp => A::from_raw(166), Key::ChannelDown => A::from_raw(167),
-        Key::Source => return Err(UNSUPPORTED),
-    })
+        // Standard Android KeyEvent codes. The TV firmware handles the actual input switch.
+        Key::LiveTv => A::from_raw(170), Key::Source => A::from_raw(178),
+        Key::Satellite => A::from_raw(237), Key::AntennaCable => A::from_raw(242),
+    }
 }
 
-fn tizen_key(key: Key) -> TizenRemoteKey {
+fn tizen_key(key: Key) -> TvResult<TizenRemoteKey> {
     use TizenRemoteKey as T;
-    match key {
+    Ok(match key {
         Key::Home => T::Home, Key::Back => T::Return, Key::Up => T::Up, Key::Down => T::Down,
         Key::Left => T::Left, Key::Right => T::Right, Key::Ok => T::Enter,
         Key::Louder => T::VolumeUp, Key::Quieter => T::VolumeDown, Key::Mute => T::Mute,
         Key::Power => T::Power, Key::Play => T::Play, Key::Pause => T::Pause,
         Key::ChannelUp => T::ChannelUp, Key::ChannelDown => T::ChannelDown, Key::Source => T::Source,
-    }
+        Key::LiveTv | Key::AntennaCable | Key::Satellite => return Err(UNSUPPORTED),
+    })
 }
 
 fn channel_digits(number: &str) -> TvResult<impl Iterator<Item = u8> + '_> {
@@ -455,7 +624,7 @@ pub async fn tv_tune_channel(
     confirm: bool,
 ) -> TvResult<()> {
     let digits = channel_digits(&number)?;
-    let mut slot = state.0.try_lock().map_err(|_| BUSY)?;
+    let mut slot = state.slot.try_lock().map_err(|_| BUSY)?;
     let Slot::Live(session) = &mut *slot else { return Err(DISCONNECTED) };
     let result = timeout(COMMAND_TIMEOUT, async {
         for digit in digits {
@@ -532,7 +701,7 @@ pub async fn tv_set_volume(state: State<'_, TvState>, percent: u8) -> TvResult<(
     if percent > 100 {
         return Err("Громкость должна быть от 0 до 100%.");
     }
-    let mut slot = state.0.try_lock().map_err(|_| BUSY)?;
+    let mut slot = state.slot.try_lock().map_err(|_| BUSY)?;
     let Slot::Live(session) = &mut *slot else { return Err(DISCONNECTED) };
     match session {
         Session::Android(connection) => adjust_android_volume(&connection.remote, percent).await,
@@ -604,7 +773,7 @@ impl WebosConnection {
 
 #[tauri::command]
 pub async fn tv_apps(state: State<'_, TvState>) -> TvResult<Vec<TvApp>> {
-    let mut slot = state.0.try_lock().map_err(|_| BUSY)?;
+    let mut slot = state.slot.try_lock().map_err(|_| BUSY)?;
     let Slot::Live(Session::Webos(connection)) = &mut *slot else { return Err(UNSUPPORTED) };
     let payload = timeout(COMMAND_TIMEOUT, connection.session.request(SsapUri::SystemLauncherListApps, None))
         .await.ok().and_then(Result::ok)
@@ -622,7 +791,7 @@ pub async fn tv_apps(state: State<'_, TvState>) -> TvResult<Vec<TvApp>> {
 
 #[tauri::command]
 pub async fn tv_launch_app(state: State<'_, TvState>, id: String) -> TvResult<()> {
-    let mut slot = state.0.try_lock().map_err(|_| BUSY)?;
+    let mut slot = state.slot.try_lock().map_err(|_| BUSY)?;
     let Slot::Live(Session::Webos(connection)) = &mut *slot else { return Err(UNSUPPORTED) };
     if !connection.apps.iter().any(|app| app.id == id) {
         return Err("Выберите приложение из списка телевизора.");
@@ -646,10 +815,13 @@ mod tests {
     }
 
     #[test]
-    fn android_does_not_offer_unreliable_input_selection() {
-        assert!(android_key(Key::Source).is_err());
-        assert_eq!(android_key(Key::ChannelUp).unwrap().raw(), 166);
-        assert_eq!(tizen_key(Key::Source).as_str(), "KEY_SOURCE");
+    fn source_commands_use_standard_platform_keys() {
+        assert_eq!(android_key(Key::Source).raw(), 178);
+        assert_eq!(android_key(Key::LiveTv).raw(), 170);
+        assert_eq!(android_key(Key::Satellite).raw(), 237);
+        assert_eq!(android_key(Key::AntennaCable).raw(), 242);
+        assert_eq!(android_key(Key::ChannelUp).raw(), 166);
+        assert_eq!(tizen_key(Key::Source).unwrap().as_str(), "KEY_SOURCE");
     }
 
     #[test]

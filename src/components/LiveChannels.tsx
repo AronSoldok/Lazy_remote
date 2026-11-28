@@ -21,10 +21,11 @@ type Props = {
   canTune: boolean;
   lastNumber: string | null;
   onTune: (number: string, confirm: boolean) => void;
+  onSources?: () => void;
   channelControls: ReactNode;
 };
 
-export default function LiveChannels({ busy, canTune, lastNumber, onTune, channelControls }: Props) {
+export default function LiveChannels({ busy, canTune, lastNumber, onTune, onSources, channelControls }: Props) {
   const [channels, setChannels] = useState(() => parseSavedChannels(readLocal(CHANNELS_KEY)));
   const [confirm, setConfirm] = useState(() => readLocal(CONFIRM_KEY) === 'true');
   const [query, setQuery] = useState('');
@@ -77,7 +78,12 @@ export default function LiveChannels({ busy, canTune, lastNumber, onTune, channe
     <>
       <section className="channel-hero">
         <div className="channel-hero-content">
-          <h1>Телеканалы</h1>
+          <div className="channel-hero-heading">
+            <h1>Телеканалы</h1>
+            {onSources && <button type="button" className="secondary-button" disabled={busy} onClick={onSources}>
+              <Icon name="cable" size={17}/> Источники
+            </button>}
+          </div>
           <form className="channel-search" onSubmit={submitSearch}>
             <label className="search-box">
               <Icon name="search" size={19}/>

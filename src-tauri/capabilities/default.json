@@ -3,5 +3,5 @@
   "identifier": "main-window",
   "description": "Local Lazy Remote interface",
   "windows": ["main"],
-  "permissions": []
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
 }

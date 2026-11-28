@@ -1,6 +1,6 @@
 [package]
 name = "lazy-remote"
-version = "0.2.1"
+version = "0.3.0"
 description = "A local-first TV control interface"
 edition = "2021"
 rust-version = "1.90"
@@ -17,10 +17,16 @@ tauri = { version = "=2.12.7", features = [] }
 chromiacast = { version = "=0.3.1", features = ["android-tv"] }
 mdns-sd = "0.20.3"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tv-rs-tizen = "=0.7.1"
 tv-rs-transport = { version = "=0.7.1", default-features = false, features = ["rustls"] }
 tv-rs-webos = "=0.7.1"
+zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [profile.release]
 strip = true
