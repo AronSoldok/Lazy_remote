@@ -11,6 +11,8 @@ pub fn run() {
             tv::tv_status,
             tv::tv_disconnect,
             tv::tv_send,
+            tv::tv_tune_channel,
+            tv::tv_set_volume,
             tv::tv_apps,
             tv::tv_launch_app,
         ])

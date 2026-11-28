@@ -3,10 +3,12 @@ import type { FormEvent } from 'react';
 import Icon from './Icon';
 import type { IconName } from './Icon';
 import Modal from './Modal';
+import LiveChannels from './LiveChannels';
+import LiveVolume from './LiveVolume';
 import { nativeTvAvailable, platformNames, tv, tvError } from '../lib/tv';
 import type { Candidate, Device, Platform, TvApp, TvKey } from '../lib/tv';
 
-type Work = 'discover' | 'connect' | 'pin' | 'disconnect' | 'apps' | 'launch' | 'key';
+type Work = 'discover' | 'connect' | 'pin' | 'disconnect' | 'apps' | 'launch' | 'key' | 'channel' | 'volume';
 const platforms = Object.keys(platformNames) as Platform[];
 
 export default function LiveTv({ onDemo }: { onDemo: () => void }) {
@@ -22,7 +24,16 @@ export default function LiveTv({ onDemo }: { onDemo: () => void }) {
   const [query, setQuery] = useState('');
   const [remoteOpen, setRemoteOpen] = useState(false);
   const [confirmPower, setConfirmPower] = useState(false);
+  const [deviceOpen, setDeviceOpen] = useState(false);
+  const [page, setPage] = useState<'channels' | 'apps'>('channels');
+  const [lastNumber, setLastNumber] = useState<string | null>(null);
   const operation = useRef<Work | null>(null);
+
+  useEffect(() => {
+    if (!notice || notice.error) return;
+    const timer = window.setTimeout(() => setNotice(undefined), 3500);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   const connected = device !== null;
   useEffect(() => {
@@ -37,6 +48,9 @@ export default function LiveTv({ onDemo }: { onDemo: () => void }) {
           setApps(null);
           setRemoteOpen(false);
           setConfirmPower(false);
+          setDeviceOpen(false);
+          setPage('channels');
+          setLastNumber(null);
           setNotice({ message: 'Связь с телевизором потеряна. Подключитесь снова.', error: true });
         }
       }).catch(() => { /* A busy native session can be checked again on the next tick. */ });
@@ -105,23 +119,46 @@ export default function LiveTv({ onDemo }: { onDemo: () => void }) {
       setApps(null);
       setQuery('');
       setRemoteOpen(false);
+      setDeviceOpen(false);
+      setPage('channels');
+      setLastNumber(null);
     });
+  }
+
+  async function refreshDevice() {
+    const next = await tv.status().catch(() => undefined);
+    if (next === null) {
+      setDevice(null);
+      setApps(null);
+      setRemoteOpen(false);
+      setConfirmPower(false);
+      setDeviceOpen(false);
+      setPage('channels');
+      setLastNumber(null);
+    } else if (next) {
+      setDevice(next);
+    }
   }
 
   function send(key: TvKey) {
     void run('key', async () => {
-      try {
-        await tv.send(key);
-      } finally {
-        const next = await tv.status().catch(() => undefined);
-        if (next === null) {
-          setDevice(null);
-          setApps(null);
-          setRemoteOpen(false);
-        } else if (next) {
-          setDevice(next);
-        }
-      }
+      try { await tv.send(key); }
+      finally { await refreshDevice(); }
+    });
+  }
+
+  function tune(number: string, confirm: boolean) {
+    void run('channel', async () => {
+      await tv.tune(number, confirm);
+      setLastNumber(number);
+      setNotice({ message: `На ТВ отправлен номер ${number}.` });
+    });
+  }
+
+  function setVolume(percent: number) {
+    void run('volume', async () => {
+      try { await tv.setVolume(percent); }
+      finally { await refreshDevice(); }
     });
   }
 
@@ -145,11 +182,85 @@ export default function LiveTv({ onDemo }: { onDemo: () => void }) {
     return <button type="button" className="secondary-button" disabled={busy} onClick={() => send(key)}><Icon name={icon} size={17}/>{label}</button>;
   }
 
+  if (device) return (
+    <div className="watch-shell">
+      <aside className="watch-sidebar">
+        <div className="watch-brand"><span aria-hidden="true">L.</span> lazy<span>remote.</span></div>
+        <button className="watch-device" disabled={busy} onClick={() => setDeviceOpen(true)}>
+          <span className="watch-device-icon"><Icon name="monitor" size={21}/></span>
+          <span className="watch-device-copy"><strong>{device.name}</strong><small><span className="status-dot"/> {status}</small></span>
+          <Icon name="chevronDown" size={15}/>
+        </button>
+        <nav aria-label="Разделы">
+          <button className="watch-nav-button" aria-current={page === 'channels' ? 'page' : undefined} onClick={() => setPage('channels')}><Icon name="tv" size={19}/>Телеканалы</button>
+          {device.apps && <button className="watch-nav-button" aria-current={page === 'apps' ? 'page' : undefined} onClick={() => setPage('apps')}><Icon name="grid" size={19}/>Приложения</button>}
+          {device.keys && <button className="watch-nav-button watch-mobile-remote" onClick={() => setRemoteOpen(true)}><Icon name="sliders" size={19}/>Управление</button>}
+        </nav>
+      </aside>
+      <main className="watch-main">
+        {page === 'channels' && <LiveChannels
+          busy={busy}
+          canTune={device.channelKeys && device.poweredOn !== false}
+          lastNumber={lastNumber}
+          onTune={tune}
+          channelControls={device.channelKeys && <>
+            {action('Предыдущий', 'skipBack', 'channelDown')}
+            {action('Следующий', 'skipForward', 'channelUp')}
+          </>}
+        />}
+        {page === 'apps' && device.apps && <section className="live-panel">
+          <div className="live-heading"><h1>Приложения на ТВ</h1><button className="secondary-button" disabled={busy} onClick={loadApps}>{apps ? 'Обновить' : 'Загрузить список'}</button></div>
+          {apps && <label className="live-app-search">Найти приложение<input value={query} onChange={event => setQuery(event.target.value)} type="search"/></label>}
+          {visibleApps?.length === 0 && <p>Приложения не найдены.</p>}
+          {!!visibleApps?.length && <ul className="live-list live-apps">{visibleApps.map(app => <li key={app.id}>
+            <button className="live-option" disabled={busy} onClick={() => launchApp(app)}><Icon name="grid"/><strong>{app.name}</strong><Icon name="play" size={16}/></button>
+          </li>)}</ul>}
+        </section>}
+      </main>
+      {!remoteOpen && !confirmPower && !deviceOpen && notice && <div className={notice.error ? 'watch-notice has-error' : 'watch-notice'}>{feedback}
+        {notice.error && <button className="icon-button" aria-label="Закрыть сообщение" onClick={() => setNotice(undefined)}><Icon name="close" size={16}/></button>}
+      </div>}
+      <footer className="watch-player" aria-label="Громкость и управление телевизором">
+        <div className="watch-player-device"><span className="watch-device-icon"><Icon name="tv" size={22}/></span><div><strong>{device.name}</strong><small>{status}</small></div></div>
+        <LiveVolume volume={device.volume} adjustable={device.volumeControl} muted={device.muted}
+          busy={busy || device.poweredOn === false} applying={work === 'volume'} canStep={device.keys}
+          onMute={() => send('mute')} onStep={direction => send(direction === -1 ? 'quieter' : 'louder')} onSet={setVolume}/>
+        {device.keys && <button className="secondary-button player-remote" onClick={() => setRemoteOpen(true)}><Icon name="sliders" size={17}/> Управление</button>}
+      </footer>
+      {remoteOpen && <Modal title="Управление телевизором" onClose={() => setRemoteOpen(false)}>
+        <div className="direction-pad">{([
+          ['up', 'Вверх', 'up'], ['left', 'Влево', 'left'], ['ok', 'OK'], ['right', 'Вправо', 'right'], ['down', 'Вниз', 'down'],
+        ] as [TvKey, string, IconName?][]).map(([key, label, icon]) => (
+          <button type="button" key={key} className={`direction-${key}`} disabled={busy} aria-label={label} onClick={() => send(key)}>{icon ? <Icon name={icon} size={24}/> : label}</button>
+        ))}</div>
+        <div className="live-actions">
+          {action('Назад', 'left', 'back')}{action('Домой', 'home', 'home')}
+          {action('Воспроизвести', 'play', 'play')}{action('Пауза', 'pause', 'pause')}
+          {device.inputPicker && action('Источники', 'cable', 'source')}
+        </div>
+        {feedback}
+      </Modal>}
+      {deviceOpen && <Modal title="Телевизор" onClose={() => setDeviceOpen(false)}>
+        <p className="modal-description">{device.name} · {platformNames[device.platform]}</p>
+        <div className="live-actions">
+          <button className="secondary-button" disabled={busy} onClick={disconnect}><Icon name="unplug" size={17}/> Отключиться</button>
+          {device.power && <button className="secondary-button" disabled={busy} onClick={() => { setDeviceOpen(false); setConfirmPower(true); }}><Icon name="power" size={17}/> Питание</button>}
+        </div>
+      </Modal>}
+      {confirmPower && <Modal title="Питание телевизора" onClose={() => setConfirmPower(false)}>
+        <p className="modal-description">В режиме глубокого сна телевизор может потерять соединение с сетью.</p>
+        <button className="primary-button" disabled={busy} onClick={() => { setConfirmPower(false); send('power'); }}>
+          <Icon name="power" size={17}/>{device.platform === 'webos' ? 'Выключить ТВ' : 'Переключить питание'}
+        </button>
+      </Modal>}
+    </div>
+  );
+
   return (
     <div className="live-shell">
       <header className="live-header">
         <div className="live-brand"><span aria-hidden="true">L.</span> Lazy Remote</div>
-        <button className="secondary-button" disabled={busy || !!device || !!pairingName} onClick={onDemo}>Демо-режим</button>
+        <button className="secondary-button" disabled={busy || !!pairingName} onClick={onDemo}>Демо-режим</button>
       </header>
       <main className="live-main">
         {!device && <>
@@ -195,63 +306,8 @@ export default function LiveTv({ onDemo }: { onDemo: () => void }) {
           </>}
         </>}
 
-        {device && <>
-          <h1>{device.name}</h1>
-          <p className="live-intro"><span className="status-dot"/> {status} · {platformNames[device.platform]}</p>
-          <section className="live-panel">
-            <div className="live-heading">
-              <h2>Быстрые действия</h2>
-              <button className="secondary-button" disabled={busy} onClick={disconnect}>Отключиться</button>
-            </div>
-            <div className="live-actions">
-              {device.keys && action('Домой', 'home', 'home')}
-              {device.inputPicker && action('Меню источников', 'cable', 'source')}
-              {device.keys && <button className="secondary-button" onClick={() => setRemoteOpen(true)}><Icon name="sliders" size={17}/>Управление</button>}
-              {device.power && <button className="secondary-button" disabled={busy} onClick={() => setConfirmPower(true)}><Icon name="power" size={17}/>Питание</button>}
-            </div>
-          </section>
-          {device.keys && <section className="live-panel">
-            <h2>Звук и просмотр</h2>
-            {device.volume !== null && <p>Громкость телевизора: {device.volume}%{device.muted ? ' · звук отключён' : ''}</p>}
-            <div className="live-actions">
-              {action('Тише', 'volume', 'quieter')}
-              {action('Громче', 'volume', 'louder')}
-              {action('Без звука', 'muted', 'mute')}
-              {action('Воспроизвести', 'play', 'play')}
-              {action('Пауза', 'pause', 'pause')}
-            </div>
-            {device.channelKeys && <div className="live-actions">
-              {action('Предыдущий канал', 'skipBack', 'channelDown')}
-              {action('Следующий канал', 'skipForward', 'channelUp')}
-            </div>}
-          </section>}
-          {device.apps && <section className="live-panel">
-            <div className="live-heading"><h2>Приложения на ТВ</h2><button className="secondary-button" disabled={busy} onClick={loadApps}>{apps ? 'Обновить' : 'Загрузить список'}</button></div>
-            {apps && <label className="live-app-search">Найти приложение<input value={query} onChange={event => setQuery(event.target.value)} type="search"/></label>}
-            {visibleApps?.length === 0 && <p>Приложения не найдены.</p>}
-            {!!visibleApps?.length && <ul className="live-list live-apps">{visibleApps.map(app => <li key={app.id}>
-              <button className="live-option" disabled={busy} onClick={() => launchApp(app)}><Icon name="grid"/><strong>{app.name}</strong><Icon name="play" size={16}/></button>
-            </li>)}</ul>}
-          </section>}
-          <p className="live-intro">Доступность команд зависит от модели, источника сигнала и текущего режима ТВ.</p>
-        </>}
-        {!remoteOpen && !confirmPower && feedback}
-      </main>
-      {remoteOpen && device && <Modal title="Управление телевизором" onClose={() => setRemoteOpen(false)}>
-        <div className="direction-pad">{([
-          ['up', 'Вверх', 'up'], ['left', 'Влево', 'left'], ['ok', 'OK'], ['right', 'Вправо', 'right'], ['down', 'Вниз', 'down'],
-        ] as [TvKey, string, IconName?][]).map(([key, label, icon]) => (
-          <button type="button" key={key} className={`direction-${key}`} disabled={busy} aria-label={label} onClick={() => send(key)}>{icon ? <Icon name={icon} size={24}/> : label}</button>
-        ))}</div>
-        <div className="live-actions">{action('Назад', 'left', 'back')}{action('Домой', 'home', 'home')}</div>
         {feedback}
-      </Modal>}
-      {confirmPower && device && <Modal title="Питание телевизора" onClose={() => setConfirmPower(false)}>
-        <p className="modal-description">В режиме глубокого сна телевизор может потерять соединение с сетью.</p>
-        <button className="primary-button" disabled={busy} onClick={() => { setConfirmPower(false); send('power'); }}>
-          <Icon name="power" size={17}/>{device.platform === 'webos' ? 'Выключить ТВ' : 'Переключить питание'}
-        </button>
-      </Modal>}
+      </main>
     </div>
   );
 }

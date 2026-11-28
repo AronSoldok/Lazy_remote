@@ -19,6 +19,7 @@ export type Device = {
   apps: boolean;
   inputPicker: boolean;
   channelKeys: boolean;
+  volumeControl: boolean;
 };
 export type Connection = { stage: 'pin'; name: string } | { stage: 'connected'; device: Device };
 export type TvApp = { id: string; name: string };
@@ -34,6 +35,8 @@ export const tv = {
   status: () => invoke<Device | null>('tv_status'),
   disconnect: () => invoke<void>('tv_disconnect'),
   send: (key: TvKey) => invoke<void>('tv_send', { key }),
+  tune: (number: string, confirm: boolean) => invoke<void>('tv_tune_channel', { number, confirm }),
+  setVolume: (percent: number) => invoke<void>('tv_set_volume', { percent }),
   apps: () => invoke<TvApp[]>('tv_apps'),
   launch: (id: string) => invoke<void>('tv_launch_app', { id }),
 };

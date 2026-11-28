@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, Mutex};
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 use tv_rs_tizen::{TizenClient, TizenRemoteKey, TizenSession};
 use tv_rs_transport::{cert_sink, TlsPolicy};
 use tv_rs_webos::{extract_socket_path, PointerFrame, PointerSocket, SsapUri, WebosClient, WebosSession};
@@ -56,6 +56,7 @@ pub struct Device {
     apps: bool,
     input_picker: bool,
     channel_keys: bool,
+    volume_control: bool,
 }
 
 #[derive(Serialize)]
@@ -89,6 +90,7 @@ struct WebosConnection {
     policy: TlsPolicy,
     address: Ipv4Addr,
     apps: Vec<TvApp>,
+    volume: Option<u8>,
 }
 
 enum Session {
@@ -262,12 +264,13 @@ async fn connect_webos(address: Ipv4Addr) -> TvResult<Session> {
         .pinned_port(3001)
         .with_device_name(CLIENT)
         .with_tls_policy(tls.clone());
-    let session = timeout(CONNECTION_TIMEOUT, client.connect()).await
+    let mut session = timeout(CONNECTION_TIMEOUT, client.connect()).await
         .ok().and_then(Result::ok)
         .ok_or("LG webOS не подтвердил подключение. Проверьте адрес и разрешите запрос на экране ТВ.")?;
     let fingerprint = tls.recorded_fingerprint().ok_or("Не получен сертификат LG webOS.")?;
+    let volume = timeout(Duration::from_secs(2), session.get_volume()).await.ok().and_then(Result::ok);
     Ok(Session::Webos(Box::new(WebosConnection {
-        session, pointer: None, policy: TlsPolicy::Pinned(fingerprint), address, apps: Vec::new(),
+        session, pointer: None, policy: TlsPolicy::Pinned(fingerprint), address, apps: Vec::new(), volume,
     })))
 }
 
@@ -317,7 +320,7 @@ impl Session {
         let mut device = Device {
             name: String::new(), platform: Platform::AndroidTv, powered_on: None,
             volume: None, muted: None, power: true, keys: true, apps: false,
-            input_picker: false, channel_keys: true,
+            input_picker: false, channel_keys: true, volume_control: false,
         };
         match self {
             Self::Android(connection) => {
@@ -329,14 +332,17 @@ impl Session {
                 device.power = remote.features().contains(AndroidTvRemoteFeatures::POWER);
                 device.powered_on = device.power.then(|| remote.powered_on());
                 if let Some(volume) = remote.volume().filter(|value| value.maximum > 0) {
-                    device.volume = Some((u64::from(volume.level) * 100 / u64::from(volume.maximum)).min(100) as u32);
+                    device.volume = Some(volume_percent(volume.level, volume.maximum));
                     device.muted = Some(volume.muted);
+                    device.volume_control = device.keys;
                 }
             }
-            Self::Webos(_) => {
+            Self::Webos(connection) => {
                 device.name = "LG webOS".to_owned();
                 device.platform = Platform::Webos;
                 device.apps = true;
+                device.volume = connection.volume.map(u32::from);
+                device.volume_control = connection.volume.is_some();
             }
             Self::Tizen(session) => {
                 device.name = display_name(session.tv_name().unwrap_or(""), "Samsung Tizen");
@@ -435,7 +441,123 @@ fn tizen_key(key: Key) -> TizenRemoteKey {
     }
 }
 
+fn channel_digits(number: &str) -> TvResult<impl Iterator<Item = u8> + '_> {
+    if number.is_empty() || number.len() > 4 || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("Введите номер канала от одной до четырёх цифр.");
+    }
+    Ok(number.bytes().map(|byte| byte - b'0'))
+}
+
+#[tauri::command]
+pub async fn tv_tune_channel(
+    state: State<'_, TvState>,
+    number: String,
+    confirm: bool,
+) -> TvResult<()> {
+    let digits = channel_digits(&number)?;
+    let mut slot = state.0.try_lock().map_err(|_| BUSY)?;
+    let Slot::Live(session) = &mut *slot else { return Err(DISCONNECTED) };
+    let result = timeout(COMMAND_TIMEOUT, async {
+        for digit in digits {
+            match &mut *session {
+                Session::Android(connection) => {
+                    // Android KEYCODE_0 through KEYCODE_9 are consecutive.
+                    connection.remote.press_key(AndroidTvKeyCode::from_raw(7 + u16::from(digit)))
+                        .await.map_err(|_| "Телевизор не принял команду номера канала.")?;
+                }
+                Session::Webos(connection) => connection.send_button(&digit.to_string()).await?,
+                Session::Tizen(connection) => connection.send_key_code(&format!("KEY_{digit}"))
+                    .await.map_err(|_| "Телевизор не принял команду номера канала.")?,
+            }
+            // Treat the sequence as one operation so other controls cannot split the number.
+            sleep(Duration::from_millis(125)).await;
+        }
+        if confirm {
+            send_key(session, Key::Ok).await?;
+        }
+        Ok(())
+    }).await;
+    match result {
+        Ok(result) => result,
+        Err(_) => Err("Телевизор перестал отвечать. Попробуйте переключить канал снова."),
+    }
+}
+
+fn volume_percent(level: u32, maximum: u32) -> u32 {
+    ((u64::from(level.min(maximum)) * 100 + u64::from(maximum / 2)) / u64::from(maximum)) as u32
+}
+
+fn volume_target(percent: u8, maximum: u32) -> u32 {
+    ((u64::from(percent) * u64::from(maximum) + 50) / 100) as u32
+}
+
+async fn adjust_android_volume(remote: &AndroidTvRemote, percent: u8) -> TvResult<()> {
+    let mut previous = remote.volume().filter(|volume| volume.maximum > 0).ok_or(UNSUPPORTED)?;
+    let target = volume_target(percent, previous.maximum);
+    let mut events = remote.subscribe();
+    let deadline = Instant::now() + Duration::from_secs(7);
+    while previous.level != target {
+        let increasing = previous.level < target;
+        let key = if increasing { AndroidTvKeyCode::VOLUME_UP } else { AndroidTvKeyCode::VOLUME_DOWN };
+        timeout_at(deadline, remote.press_key(key)).await
+            .map_err(|_| "Телевизор не подтвердил новую громкость.")?
+            .map_err(|_| "Телевизор не принял команду громкости.")?;
+        let step_deadline = deadline.min(Instant::now() + Duration::from_millis(600));
+        let next = loop {
+            if let Some(next) = remote.volume().filter(|next| next.level != previous.level) {
+                break next;
+            }
+            match timeout_at(step_deadline, events.recv()).await {
+                Ok(Ok(AndroidTvRemoteEvent::Disconnected { .. }))
+                | Ok(Err(broadcast::error::RecvError::Closed)) => return Err(DISCONNECTED),
+                Err(_) => return Err("Телевизор не подтвердил новую громкость."),
+                _ => {}
+            }
+        };
+        if next.maximum != previous.maximum || (increasing && next.level < previous.level)
+            || (!increasing && next.level > previous.level)
+        {
+            return Err("Уровень изменился на телевизоре. Проверьте громкость и попробуйте снова.");
+        }
+        if (increasing && next.level >= target) || (!increasing && next.level <= target) {
+            return Ok(());
+        }
+        previous = next;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn tv_set_volume(state: State<'_, TvState>, percent: u8) -> TvResult<()> {
+    if percent > 100 {
+        return Err("Громкость должна быть от 0 до 100%.");
+    }
+    let mut slot = state.0.try_lock().map_err(|_| BUSY)?;
+    let Slot::Live(session) = &mut *slot else { return Err(DISCONNECTED) };
+    match session {
+        Session::Android(connection) => adjust_android_volume(&connection.remote, percent).await,
+        Session::Webos(connection) if connection.volume.is_some() => {
+            timeout(Duration::from_secs(4), connection.session.set_volume(percent)).await
+                .ok().and_then(Result::ok).ok_or("Телевизор не принял команду громкости.")?;
+            if connection.refresh_volume().await {
+                Ok(())
+            } else {
+                Err("Телевизор не подтвердил новую громкость.")
+            }
+        }
+        _ => Err(UNSUPPORTED),
+    }
+}
+
 impl WebosConnection {
+    async fn refresh_volume(&mut self) -> bool {
+        if let Ok(Ok(level)) = timeout(Duration::from_secs(2), self.session.get_volume()).await {
+            self.volume = Some(level);
+            return true;
+        }
+        false
+    }
+
     async fn send(&mut self, key: Key) -> TvResult<()> {
         let uri = match key {
             Key::Power => Some(SsapUri::SystemTurnOff),
@@ -454,6 +576,14 @@ impl WebosConnection {
             Key::ChannelUp => "CHANNELUP", Key::ChannelDown => "CHANNELDOWN",
             _ => return Err(UNSUPPORTED),
         };
+        self.send_button(button).await?;
+        if matches!(key, Key::Louder | Key::Quieter) && self.volume.is_some() {
+            self.refresh_volume().await;
+        }
+        Ok(())
+    }
+
+    async fn send_button(&mut self, button: &str) -> TvResult<()> {
         if self.pointer.is_none() {
             let payload = self.session.request(SsapUri::NetworkInputGetPointerSocket, None)
                 .await.map_err(|_| "На LG не удалось открыть канал управления кнопками.")?;
@@ -527,5 +657,21 @@ mod tests {
         let response = format!("HTTP/1.1 200 OK\r\nsT: {WEBOS_SERVICE}\r\n\r\n");
         assert!(matches!(ssdp_platform(response.as_bytes()), Some((Platform::Webos, _))));
         assert!(ssdp_platform(b"HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn channel_numbers_keep_their_digits_and_reject_other_keys() {
+        assert_eq!(channel_digits("0017").unwrap().collect::<Vec<_>>(), [0, 0, 1, 7]);
+        for invalid in ["", "10000", "-1", "3 4", "3.1", "４"] {
+            assert!(channel_digits(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn volume_targets_respect_the_televisions_steps() {
+        assert_eq!(volume_target(35, 25), 9);
+        assert_eq!(volume_percent(9, 25), 36);
+        assert_eq!(volume_target(0, 25), 0);
+        assert_eq!(volume_target(100, 25), 25);
     }
 }

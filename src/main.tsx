@@ -6,6 +6,7 @@ import LiveTv from './components/LiveTv';
 import './styles.css';
 import './mobile.css';
 import './live.css';
+import './watch.css';
 
 function Root() {
   const [demo, setDemo] = React.useState(false);
