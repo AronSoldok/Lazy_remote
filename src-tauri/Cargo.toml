@@ -13,7 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "=2.11.0", features = [] }
 chromiacast = { version = "=0.3.1", features = ["android-tv"] }
 mdns-sd = "0.20.3"
 serde = { version = "1", features = ["derive"] }
