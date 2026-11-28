@@ -227,7 +227,7 @@ export default function LiveTv({ onDemo }: { onDemo: () => void }) {
           onMute={() => send('mute')} onStep={direction => send(direction === -1 ? 'quieter' : 'louder')} onSet={setVolume}/>
         {device.keys && <button className="secondary-button player-remote" onClick={() => setRemoteOpen(true)}><Icon name="sliders" size={17}/> Управление</button>}
       </footer>
-      {remoteOpen && <Modal title="Управление телевизором" onClose={() => setRemoteOpen(false)}>
+      {remoteOpen && <Modal title="Управление телевизором" className="watch-remote-dialog" onClose={() => setRemoteOpen(false)}>
         <div className="direction-pad">{([
           ['up', 'Вверх', 'up'], ['left', 'Влево', 'left'], ['ok', 'OK'], ['right', 'Вправо', 'right'], ['down', 'Вниз', 'down'],
         ] as [TvKey, string, IconName?][]).map(([key, label, icon]) => (

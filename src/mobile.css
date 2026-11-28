@@ -119,13 +119,16 @@
   .toast { bottom: calc(var(--mobile-nav-height) + var(--mobile-player-height) + var(--safe-bottom) + 10px); }
 
   .modal {
-    margin: auto 0 0;
+    inset: auto 0 var(--visible-bottom, 0px);
+    margin: 0 auto;
     width: 100%;
     max-width: none;
-    max-height: 85vh;
-    max-height: 85dvh;
-    padding: 16px calc(16px + var(--safe-right)) calc(18px + var(--safe-bottom)) calc(16px + var(--safe-left));
+    max-height: calc(var(--visible-height, 100vh) - 12px);
+    max-height: calc(var(--visible-height, 100dvh) - max(12px, var(--safe-top)));
+    padding: 12px calc(18px + var(--safe-right)) calc(14px + var(--safe-bottom)) calc(18px + var(--safe-left));
     border-radius: 16px 16px 0 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
   .modal::backdrop { backdrop-filter: none; }
   .modal-heading { margin-bottom: 10px; }

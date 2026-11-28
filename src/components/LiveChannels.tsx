@@ -34,6 +34,7 @@ export default function LiveChannels({ busy, canTune, lastNumber, onTune, channe
   const [error, setError] = useState('');
   const matches = matchingChannels(channels, query);
   const quickNumber = channelNumber(query);
+  const target = quickNumber ?? (query.trim() && matches.length === 1 ? matches[0].number : null);
 
   useEffect(() => { writeLocal(CHANNELS_KEY, JSON.stringify(channels)); }, [channels]);
   useEffect(() => { writeLocal(CONFIRM_KEY, String(confirm)); }, [confirm]);
@@ -41,7 +42,7 @@ export default function LiveChannels({ busy, canTune, lastNumber, onTune, channe
   function openEditor(channel: SavedChannel | 'new') {
     setEditor(channel);
     setNumber(channel === 'new' ? quickNumber ?? '' : channel.number);
-    setName(channel === 'new' ? '' : channel.name);
+    setName(channel === 'new' ? (quickNumber ? '' : query.trim().slice(0, 70)) : channel.name);
     setError('');
   }
 
@@ -69,24 +70,20 @@ export default function LiveChannels({ busy, canTune, lastNumber, onTune, channe
 
   function submitSearch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || !canTune) return;
-    const target = quickNumber ?? (matches.length === 1 ? matches[0].number : null);
-    if (target) onTune(target, confirm);
+    if (!busy && canTune && target) onTune(target, confirm);
   }
 
   return (
     <>
       <section className="channel-hero">
         <div className="channel-hero-content">
-          <div className="channel-hero-label"><span className="status-dot"/> Эфир, кабель и спутник</div>
           <h1>Телеканалы</h1>
-          <p>Найди канал по названию или введи его номер.</p>
           <form className="channel-search" onSubmit={submitSearch}>
             <label className="search-box">
               <Icon name="search" size={19}/>
-              <input type="search" aria-label="Поиск по номеру или названию" placeholder="Номер или название канала" value={query} onChange={event => setQuery(event.target.value)}/>
+              <input type="search" aria-label="Поиск по номеру или названию" placeholder="Номер или название" value={query} onChange={event => setQuery(event.target.value)}/>
             </label>
-            <button className="primary-button" disabled={busy || !canTune || (!quickNumber && matches.length !== 1)}>
+            <button className="primary-button" disabled={busy || !canTune || !target}>
               <Icon name="play" size={16}/> Включить
             </button>
           </form>
@@ -96,8 +93,8 @@ export default function LiveChannels({ busy, canTune, lastNumber, onTune, channe
 
       <section className="channel-library" aria-labelledby="my-channels-heading">
         <div className="channel-library-heading">
-          <div><h2 id="my-channels-heading">Мои каналы <span>{channels.length}</span></h2><p>Добавь номера из списка каналов на телевизоре.</p></div>
-          <button className="secondary-button" onClick={() => openEditor('new')}><Icon name="plus" size={17}/> Добавить</button>
+          <h2 id="my-channels-heading">Мои каналы</h2>
+          <button className="secondary-button" onClick={() => openEditor('new')} aria-label="Добавить канал"><Icon name="plus" size={17}/> Добавить</button>
         </div>
         {matches.length > 0 ? (
           <ul className="saved-channels">{matches.map(channel => (
@@ -114,8 +111,8 @@ export default function LiveChannels({ busy, canTune, lastNumber, onTune, channe
           <div className="channel-empty">
             <span className="channel-empty-icon"><Icon name={query ? 'search' : 'tv'} size={22}/></span>
             <div>
-              <strong>{query ? 'В «Моих каналах» совпадений нет' : 'Здесь будут твои каналы'}</strong>
-              <p>{query && quickNumber ? 'Можно сразу включить введённый номер.' : query ? 'Попробуй другой номер или название.' : 'Номера и названия сохраняются на этом устройстве.'}</p>
+              <strong>{query ? 'В списке нет совпадений' : 'Список пока пуст'}</strong>
+              <p>{query && quickNumber ? 'Нажмите «Включить», чтобы отправить номер на ТВ.' : query ? 'Попробуйте другой запрос или добавьте канал.' : 'Добавьте номер и название канала из списка на телевизоре.'}</p>
             </div>
           </div>
         )}
@@ -125,11 +122,11 @@ export default function LiveChannels({ busy, canTune, lastNumber, onTune, channe
         </div>
       </section>
 
-      {editor && <Modal title={editor === 'new' ? 'Добавить канал' : 'Изменить канал'} onClose={() => setEditor(null)}>
+      {editor && <Modal title={editor === 'new' ? 'Добавить канал' : 'Изменить канал'} className="channel-editor" onClose={() => setEditor(null)}>
         <form className="live-form" onSubmit={saveChannel}>
           <div className="live-fields">
-            <label>Номер<input required autoFocus inputMode="numeric" pattern="[0-9]{1,4}" maxLength={4} value={number} onChange={event => setNumber(event.target.value)}/></label>
-            <label>Название<input required maxLength={70} value={name} onChange={event => setName(event.target.value)}/></label>
+            <label>Номер<input required inputMode="numeric" enterKeyHint="next" pattern="[0-9]{1,4}" maxLength={4} value={number} onChange={event => setNumber(event.target.value)}/></label>
+            <label>Название<input required enterKeyHint="done" maxLength={70} value={name} onChange={event => setName(event.target.value)}/></label>
           </div>
           {error && <p role="alert" className="live-feedback live-error">{error}</p>}
           <div className="live-actions">
