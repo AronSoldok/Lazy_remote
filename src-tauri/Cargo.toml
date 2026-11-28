@@ -1,9 +1,9 @@
 [package]
 name = "lazy-remote"
 version = "0.1.0"
-description = "A local-first TV control interface — demonstration prototype"
+description = "A local-first TV control interface"
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.89"
 
 [lib]
 name = "lazy_remote_lib"
@@ -14,6 +14,13 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+chromiacast = { version = "=0.3.1", features = ["android-tv"] }
+mdns-sd = "0.20.3"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tv-rs-tizen = "=0.7.1"
+tv-rs-transport = { version = "=0.7.1", default-features = false, features = ["rustls"] }
+tv-rs-webos = "=0.7.1"
 
 [profile.release]
 strip = true

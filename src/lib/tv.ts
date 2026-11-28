@@ -1,0 +1,43 @@
+import { invoke, isTauri } from '@tauri-apps/api/core';
+
+export type Platform = 'androidTv' | 'webos' | 'tizen';
+export const platformNames: Record<Platform, string> = {
+  androidTv: 'Android TV / Google TV',
+  webos: 'LG webOS',
+  tizen: 'Samsung Tizen',
+};
+
+export type Candidate = { name: string; address: string; platform: Platform };
+export type Device = {
+  name: string;
+  platform: Platform;
+  poweredOn: boolean | null;
+  volume: number | null;
+  muted: boolean | null;
+  power: boolean;
+  keys: boolean;
+  apps: boolean;
+  inputPicker: boolean;
+  channelKeys: boolean;
+};
+export type Connection = { stage: 'pin'; name: string } | { stage: 'connected'; device: Device };
+export type TvApp = { id: string; name: string };
+export type TvKey = 'home' | 'back' | 'up' | 'down' | 'left' | 'right' | 'ok' | 'louder' |
+  'quieter' | 'mute' | 'power' | 'play' | 'pause' | 'channelUp' | 'channelDown' | 'source';
+
+export const nativeTvAvailable = isTauri();
+
+export const tv = {
+  discover: () => invoke<Candidate[]>('tv_discover'),
+  connect: (address: string, platform: Platform) => invoke<Connection>('tv_connect', { address, platform }),
+  finishPairing: (pin: string) => invoke<Device>('tv_finish_pairing', { pin }),
+  status: () => invoke<Device | null>('tv_status'),
+  disconnect: () => invoke<void>('tv_disconnect'),
+  send: (key: TvKey) => invoke<void>('tv_send', { key }),
+  apps: () => invoke<TvApp[]>('tv_apps'),
+  launch: (id: string) => invoke<void>('tv_launch_app', { id }),
+};
+
+export function tvError(error: unknown): string {
+  return typeof error === 'string' ? error : 'Не удалось выполнить действие. Попробуйте снова.';
+}

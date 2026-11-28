@@ -43,7 +43,7 @@ function AppMark() {
   return <span className="brand-mark" aria-hidden="true"><svg viewBox="0 0 40 40"><path d="M11 10v21h22"/><circle cx="29" cy="11" r="5"/></svg></span>;
 }
 
-export default function App() {
+export default function App({ onLive }: { onLive: () => void }) {
   const [page, setPage] = useState<Page>('home');
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<ChannelFilter>('all');
@@ -181,6 +181,7 @@ export default function App() {
           <Icon name="chevronDown" size={14}/>
         </button>
         <div className="topbar-actions"><span className="demo-badge"><span/>Демо-режим</span><span className="topbar-divider"/>
+          <button className="icon-button" onClick={onLive} aria-label="Подключить настоящий телевизор" title="Подключить телевизор"><Icon name="wifi" size={21}/></button>
           <button className="icon-button mobile-settings" onClick={() => setOverlay('settings')} aria-label="Настройки"><Icon name="settings" size={21}/></button>
           <button className={`icon-button power-button ${!state.power ? 'power-off' : ''}`} aria-label={state.power ? 'Выключить демо-телевизор' : 'Включить демо-телевизор'} aria-pressed={state.power} onClick={() => { dispatch({ type: 'power' }); notify(state.power ? 'Демо-телевизор выключен' : 'Демо-телевизор включён'); }}><Icon name="power" size={19}/></button></div>
       </header>
@@ -218,7 +219,7 @@ export default function App() {
 
     {toast && <div className="toast" role="status"><span className="toast-check"><Icon name="check" size={15}/></span>{toast}<button aria-label="Скрыть уведомление" onClick={() => { clearTimeout(toastTimer.current); setToast(''); }}><Icon name="close" size={15}/></button></div>}
 
-    {overlay === 'device' && <Modal title="Ваш телевизор" onClose={() => setOverlay(null)}><div className="device-preview"><Icon name="monitor" size={65}/><span className="device-preview-glow"/></div><div className="device-modal-name"><h3>Artel TV</h3><span className="demo-badge"><span/>Демонстрационное устройство</span></div><div className="device-facts"><div><span>Состояние</span><strong>{state.power ? 'Включён · демо' : 'Выключен · демо'}</strong></div><div><span>Подключение</span><strong>Симуляция без сети</strong></div><div><span>Модель и система</span><strong>Пока не определены</strong></div></div><div className="inline-note"><Icon name="info" size={17}/><p>Реального подключения пока нет. Весь интерфейс работает на вымышленных данных, без поиска устройств и отправки команд в сеть.</p></div><button className="primary-button full-width" onClick={() => setOverlay(null)}>Вернуться к просмотру<Icon name="right" size={17}/></button></Modal>}
+    {overlay === 'device' && <Modal title="Ваш телевизор" onClose={() => setOverlay(null)}><div className="device-preview"><Icon name="monitor" size={65}/><span className="device-preview-glow"/></div><div className="device-modal-name"><h3>Artel TV</h3><span className="demo-badge"><span/>Демонстрационное устройство</span></div><div className="device-facts"><div><span>Состояние</span><strong>{state.power ? 'Включён · демо' : 'Выключен · демо'}</strong></div><div><span>Подключение</span><strong>Симуляция без сети</strong></div><div><span>Модель и система</span><strong>Пока не определены</strong></div></div><div className="inline-note"><Icon name="info" size={17}/><p>В демо показан вымышленный телевизор. Чтобы отправлять команды, выберите устройство в домашней сети.</p></div><button className="primary-button full-width" onClick={onLive}>Подключить телевизор<Icon name="right" size={17}/></button></Modal>}
 
     {overlay === 'settings' && <Modal title="Настройки" onClose={() => setOverlay(null)}><div className="settings-intro"><span className="settings-icon"><Icon name="settings" size={25}/></span><p>Немного настроек.<br/><strong>Больше удобства.</strong></p></div><div className="setting-row"><div><strong>Меньше анимаций</strong><p>Спокойные переходы без движения</p></div><button className={`toggle ${preferences.reducedMotion ? 'toggle-on' : ''}`} role="switch" aria-checked={preferences.reducedMotion} aria-label="Меньше анимаций" onClick={() => setPreferences(current => ({ ...current, reducedMotion: !current.reducedMotion }))}><span/></button></div><div className="setting-row"><div><strong>Горячие клавиши</strong><p>Управление с клавиатуры</p></div><button className="icon-button" aria-label="Открыть горячие клавиши" onClick={() => setOverlay('shortcuts')}><Icon name="chevronRight"/></button></div><div className="privacy-card"><Icon name="wifi" size={21}/><div><strong>Всё остаётся у вас</strong><p>Избранное и настройки сохраняются только в этом приложении. Телеметрии, аккаунтов и внешних запросов нет.</p></div></div><button className="secondary-button full-width" onClick={resetDemo}><Icon name="reset" size={17}/>Сбросить демонстрацию</button><p className="modal-footnote">Lazy Remote 0.1 · Прототип интерфейса</p></Modal>}
 

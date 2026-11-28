@@ -31,6 +31,7 @@ jobs:
       - run: npm test
       - run: npm run tauri -- icon public/favicon.svg
       - run: npm run tauri -- android init --ci --skip-targets-install
+      - run: node scripts/android-local-network.mjs
       - run: npm run tauri -- android build --ci --debug --apk --target aarch64 armv7
       - name: Verify APK signature
         run: |
