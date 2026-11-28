@@ -13,13 +13,13 @@
   },
   "dependencies": {
     "@fontsource-variable/manrope": "^5.2.8",
-    "@tauri-apps/api": "2.11.0",
+    "@tauri-apps/api": "2.12.5",
     "lucide-react": "^0.468.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.9.0",
+    "@tauri-apps/cli": "2.12.6",
     "@types/node": "^22.19.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
